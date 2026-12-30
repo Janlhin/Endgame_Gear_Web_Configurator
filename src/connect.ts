@@ -21,7 +21,7 @@ import { closeXm2we, isXm2weOpen } from "./xm2we-ui.js";
 import { xm1WriteDisabled } from "./transport.js";
 import { resetToInitial, watchDisconnect, watchPresence } from "./presence.js";
 import type { LostReason } from "./presence.js";
-import { isXm1, is8k, isFamily4, USAGE_FAMILY4, DONGLE_PIDS,
+import { isXm1, is8k, isFamily4, USAGE_FAMILY4, DONGLE_PIDS, MOUSE_PIDS,
          xm1GuardQuery, xm1GuardWrite, xm1GuardEchoByte } from "./protocol.js";
 
 export async function releaseAllDevices() {
@@ -101,6 +101,12 @@ export async function openDevice(d: HIDDevice) {
   watchDisconnect(d, reason => { void onDeviceLost(reason); });
   S.xm1 = isXm1(d.vendorId);
   S.eightK = !S.xm1 && is8k(d.productId);
+  /* ★ 8k 走独立路径、不经 0x0E 型号查询，S.gen 否则会从 resetToInitial 的 null
+     一路保持 null，导致 render 的 cpiInputBounds / cpiClamp 按 gen1（50–26000/步进 50）
+     限制 8k v2（0x1980 / 0x1978 的官方规则是 10–30000/步进 10，见 blob.ts）。
+     MOUSE_PIDS 已按 PID 标好代数，8k 与 4k 共用同一源头；未知 PID 保留 null 兜底。
+     必须在 refreshAll()（内含 parseBlob / render）之前设好。 */
+  if (S.eightK) S.gen = MOUSE_PIDS[d.productId]?.[1] ?? null;
   S.family4 = !S.xm1 && !S.eightK && (isFamily4(d.productId)
             || (d.collections || []).some((c) => c.usagePage === USAGE_FAMILY4.page));
   S.wired = S.xm1 || S.eightK || S.family4 || !DONGLE_PIDS.includes(d.productId);

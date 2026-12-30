@@ -393,16 +393,19 @@ export function render() {
   $el("pollNote").textContent = S.wired ? t("pollWiredNote") : "";
   pollSel.onchange = (e: Event) => S.stage.polling = +(e.target as HTMLSelectElement).value;
   $el<HTMLSelectElement>("motionSync").value = String(S.stage.motionSync); $el<HTMLSelectElement>("motionSync").onchange = (e: Event) => S.stage.motionSync = +(e.target as HTMLSelectElement).value;
+  /* ★ 四个布尔开关的 <option value> 是字符串 "0"/"1"（见模板），
+     `!!"0"` 恒为 true —— 选「关」也会把 flags 位写进设备。
+     与同文件其他下拉统一用 +value 解析数字，再判断是否等于 1。 */
   S.stage.slamclick = !!(S.stage.flags & 1);
-  $el<HTMLSelectElement>("slamclick").value = S.stage.slamclick ? "1" : "0"; $el<HTMLSelectElement>("slamclick").onchange = (e: Event) => S.stage.slamclick = !!(e.target as HTMLSelectElement).value;
+  $el<HTMLSelectElement>("slamclick").value = S.stage.slamclick ? "1" : "0"; $el<HTMLSelectElement>("slamclick").onchange = (e: Event) => S.stage.slamclick = +(e.target as HTMLSelectElement).value === 1;
   /* 注意：行级显示（rowV1Jitter / rowV2Max / rowV2Multi 等）**统一由 layout.ts 负责**，
      这里不再设置 display —— 两处各自切换会互相打架（8k 就同时踩到这一点）。 */
   S.stage.jitter = !!(S.stage.flags & 0x10);
-  $el<HTMLSelectElement>("jitter").value = S.stage.jitter ? "1" : "0"; $el<HTMLSelectElement>("jitter").onchange = (e: Event) => S.stage.jitter = !!(e.target as HTMLSelectElement).value;
+  $el<HTMLSelectElement>("jitter").value = S.stage.jitter ? "1" : "0"; $el<HTMLSelectElement>("jitter").onchange = (e: Event) => S.stage.jitter = +(e.target as HTMLSelectElement).value === 1;
   S.stage.maxFps = !!(S.stage.flags & 0x40);
-  $el<HTMLSelectElement>("maxFps").value = S.stage.maxFps ? "1" : "0"; $el<HTMLSelectElement>("maxFps").onchange = (e: Event) => S.stage.maxFps = !!(e.target as HTMLSelectElement).value;
+  $el<HTMLSelectElement>("maxFps").value = S.stage.maxFps ? "1" : "0"; $el<HTMLSelectElement>("maxFps").onchange = (e: Event) => S.stage.maxFps = +(e.target as HTMLSelectElement).value === 1;
   S.stage.multiclick = !!(S.stage.flags & 0x20);
-  $el<HTMLSelectElement>("multiclick").value = S.stage.multiclick ? "1" : "0"; $el<HTMLSelectElement>("multiclick").onchange = (e: Event) => S.stage.multiclick = !!(e.target as HTMLSelectElement).value;
+  $el<HTMLSelectElement>("multiclick").value = S.stage.multiclick ? "1" : "0"; $el<HTMLSelectElement>("multiclick").onchange = (e: Event) => S.stage.multiclick = +(e.target as HTMLSelectElement).value === 1;
   const toOpts: [string | number, string][] = [["off", t("minutes") === "min" ? "Off" : "关闭"]];
   for (let i = 1; i <= 120; i++) toOpts.push([i, t("minutesFmt", i)]);;
   fillSelect($el<HTMLSelectElement>("powerSaving"), toOpts, S.stage.powerSaving); $el<HTMLSelectElement>("powerSaving").value = String(S.stage.powerSaving);
