@@ -33,8 +33,42 @@ try {
   const diag = packet as Record<string, any>;
   assert.deepEqual(diag.we.eeprom, {});
   assert.match(diag.log, /EEPROM read timed out/);
-  assert.equal(diag.we.model, "XM2we (2.4G dongle)");
+  assert.equal(diag.we.model, "XM2we / OP1we (2.4G dongle)");
   assert.equal(writes, 0, "diagnostic export must not send device commands");
+
+  // Issue #28/#30: 型号按 PID 区分（含 EEPROM dump 标题用的 model），校验失败用真实语义色令牌
+  Xm2weSession.prototype.readConfig = async function () {
+    for (const [i, v] of [0x07, 0x0f, 0x1f, 0x00].entries()) this.mem.set(0x0C + i, v); // bad CRC
+    for (const [i, v] of [0x01, 0x01, 0x00, 0x00].entries()) this.mem.set(0x60 + i, v); // bad CRC
+    return this.mem;
+  };
+  const pidModels: [number, string][] = [
+    [0x1960, "XM2we (wired)"],
+    [0x1962, "OP1we (wired)"],
+    [0x1961, "XM2we / OP1we (2.4G dongle)"],
+  ];
+  for (const [pid, expected] of pidModels) {
+    const dev: any = {
+      productId: pid, vendorId: 0x3367, productName: "WE", opened: false,
+      collections: [{ usagePage: 0xFF02, usage: 1 }],
+      async open() { this.opened = true; },
+      async close() { this.opened = false; },
+      addEventListener() {}, removeEventListener() {},
+      async sendFeatureReport() {},
+    };
+    await openXm2we(dev);
+    assert.equal(el("weModel").textContent, expected, `PID 0x${pid.toString(16)} UI model`);
+    packet = null;
+    el("btnWeDiag").onclick();
+    assert.ok(packet, `PID 0x${pid.toString(16)} diagnostics export`);
+    assert.equal((packet as any).we.model, expected, `PID 0x${pid.toString(16)} diag model`);
+    for (const id of ["weCpiRows", "weBtnRows"]) {
+      const html = el(id).children.map((tr: any) =>
+        tr.children.map((td: any) => td.innerHTML).join("")).join("");
+      assert.match(html, /var\(--c-sem-err-fg\)/, `${id} bad-record color token`);
+      assert.doesNotMatch(html, /var\(--err\)/, `${id} must not use undefined --err`);
+    }
+  }
 
   el("log").style.display = "";
   el("btnWeLog").onclick();
