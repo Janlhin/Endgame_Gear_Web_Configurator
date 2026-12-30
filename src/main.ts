@@ -360,9 +360,11 @@ $el("btnConnect").onclick = async () => {
     }
     if (isXm1(pick.vendorId)) {
       const cols = (pick.collections || []).map(c => `pg0x${c.usagePage.toString(16)}/u0x${c.usage.toString(16)}`);
+      /* ★ 括号必须包住整个三元：+ 优先级高于 ?:，此前前缀字符串恒 truthy，
+         导致未选到 FF01:02 的警告永远不输出。 */
+      const hasCfgIf = (pick.collections || []).some(c => c.usagePage === 0xFF01 && c.usage === 0x02);
       log(`ℹ XM1 已打开所选集合 [${cols.join(", ")}]` +
-          (pick.collections || []).some(c => c.usagePage === 0xFF01 && c.usage === 0x02)
-            ? "" : " ⚠ 未选到 FF01:02 配置接口，若读取失败请改选同一设备的另一个集合");
+          (hasCfgIf ? "" : " ⚠ 未选到 FF01:02 配置接口，若读取失败请改选同一设备的另一个集合"));
     }
     if (DONGLE_PIDS.includes(pick.productId))
       log("ℹ 已选择接收器。若鼠标此刻插着 USB 线，无线链路是断开的——请改选鼠标设备（或拔线后再连）。");
@@ -409,22 +411,26 @@ $el("btnReset").onclick = async () => {
 /* XM1 一键回退：把上一份快照（写入前 / 上一次读取）原样写回。
    快照之间的差异同样只落在已核实字段内，所以走的还是同一个白名单。 */
 $el("btnXm1Undo").onclick = async () => {
-  if (S.xm1Snaps.length < 2) return banner("warn", t("xm1NoSnap"));
-  const prev = S.xm1Snaps[S.xm1Snaps.length - 2];
-  if (!window.confirm(t("xm1UndoConfirm").replace("{0}", new Date(prev.at).toLocaleTimeString()))) return;
-  banner("warn", t("xm1Applying"));
+  if (S.writing) return banner("warn", t("bBusy"));
+  S.writing = true;
   try {
-    await writeBlobXm1(prev.blob);
-    await readBlob();
-    S.xm1Edit = xm1Parse(blob());
-    render();
-    S.xm1Snaps.pop();                        // 丢弃"当前"这一份，回到上一份
-    banner("ok", t("xm1UndoOk"));
-    log("✓ 已回退到快照（" + new Date(prev.at).toLocaleTimeString() + "，" + prev.label + "）");
-  } catch (e) {
-    banner("err", t("xm1WriteFail") + errMsg(e));
-    log("✗ 回退失败：" + errMsg(e));
-  }
+    if (S.xm1Snaps.length < 2) return banner("warn", t("xm1NoSnap"));
+    const prev = S.xm1Snaps[S.xm1Snaps.length - 2];
+    if (!window.confirm(t("xm1UndoConfirm").replace("{0}", new Date(prev.at).toLocaleTimeString()))) return;
+    banner("warn", t("xm1Applying"));
+    try {
+      await writeBlobXm1(prev.blob);
+      await readBlob();
+      S.xm1Edit = xm1Parse(blob());
+      render();
+      S.xm1Snaps.pop();                        // 丢弃"当前"这一份，回到上一份
+      banner("ok", t("xm1UndoOk"));
+      log("✓ 已回退到快照（" + new Date(prev.at).toLocaleTimeString() + "，" + prev.label + "）");
+    } catch (e) {
+      banner("err", t("xm1WriteFail") + errMsg(e));
+      log("✗ 回退失败：" + errMsg(e));
+    }
+  } finally { S.writing = false; }
 };
 
 $el("btnSave").onclick = () => {
@@ -448,22 +454,26 @@ $el("btnSave").onclick = () => {
 /* XM1 原样写回测试：发送的每个字节都必须等于刚读回的那份（白名单强制）。
    成功后再读一次比对 —— 一致即说明「读=写同一套布局」闭环成立。 */
 $el("btnXm1Echo").onclick = async () => {
-  if (!S.xm1LastRead) return banner("err", t("bRead"));
-  if (!window.confirm(t("xm1EchoConfirm"))) return;
-  const before = S.xm1LastRead.slice();
-  banner("warn", t("xm1EchoRunning"));
-  log(`⋯ 回声写回测试：将原样写回 ${before.length} 字节（内容 = 刚读回的那份）`);
+  if (S.writing) return banner("warn", t("bBusy"));
+  S.writing = true;
   try {
-    await writeBlobXm1();
-    log("✓ 回声写回已发送，正在回读比对…");
-    await readBlob();
-    const same = !!S.blob && S.blob.length === before.length && S.blob.every((v: number, i: number) => v === before[i]);
-    if (same) { banner("ok", t("xm1EchoOk")); log("✓ 回读与写前逐字节一致 —— 布局闭环成立，可以进入下一步"); }
-    else { banner("warn", t("xm1EchoDiff")); log(`⋯ 回读与写前不同：${hex(S.blob, 32)}`); }
-  } catch (e) {
-    banner("err", t("xm1EchoFail") + errMsg(e));
-    log("✗ 回声写回失败：" + errMsg(e));
-  }
+    if (!S.xm1LastRead) return banner("err", t("bRead"));
+    if (!window.confirm(t("xm1EchoConfirm"))) return;
+    const before = S.xm1LastRead.slice();
+    banner("warn", t("xm1EchoRunning"));
+    log(`⋯ 回声写回测试：将原样写回 ${before.length} 字节（内容 = 刚读回的那份）`);
+    try {
+      await writeBlobXm1();
+      log("✓ 回声写回已发送，正在回读比对…");
+      await readBlob();
+      const same = !!S.blob && S.blob.length === before.length && S.blob.every((v: number, i: number) => v === before[i]);
+      if (same) { banner("ok", t("xm1EchoOk")); log("✓ 回读与写前逐字节一致 —— 布局闭环成立，可以进入下一步"); }
+      else { banner("warn", t("xm1EchoDiff")); log(`⋯ 回读与写前不同：${hex(S.blob, 32)}`); }
+    } catch (e) {
+      banner("err", t("xm1EchoFail") + errMsg(e));
+      log("✗ 回声写回失败：" + errMsg(e));
+    }
+  } finally { S.writing = false; }
 };
 
 $el("btnBlob").onclick = () => { if (S.blob) download(new Blob([S.blob as BlobPart]), `egg-mouse-blob-${Date.now()}.bin`); };

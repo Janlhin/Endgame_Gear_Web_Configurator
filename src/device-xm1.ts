@@ -125,24 +125,34 @@ export async function readBlobXm1() {
  *   发送白名单会把这一点**逐字节强制校验**：载荷不等于刚读回的那份就直接拦截。
  */
 export async function writeBlobXm1(payloadIn?: Uint8Array) {
+  /* ★ 整个 XM1 写事务（0x03 握手 → 0x08 写 1041B blob → 0x04 写单字节 → settle）
+     挂到 S.queue 上，与 transport.ts 的 transact 串行 —— 此前这里直接调
+     dev().sendFeatureReport()，绕开了传输层的串行队列，多个 XM1 入口并发会让
+     两个事务的报文交错、S.xm1Armed 被别的入口的 finally 提前解除。 */
   const ref = S.xm1LastRead;
   if (!S.dev || !S.xm1) throw new Error("XM1 未连接");
   if (!ref || ref.length !== 1024) throw new Error("尚未成功读取过配置");
   if (S.lastFail) throw new Error("设备状态异常，请先重新读取");
+  const data = buildXm1BlobReport(payloadIn || ref);      // 构造与校验同源
+  const byteReport = buildXm1ByteReport(ref[0]);
 
-  await xm1QueryByte();                                   // ① 握手（空载荷）
-
-  const data = buildXm1BlobReport(payloadIn || ref);      // ② 写 blob（构造与校验同源）
-  S.xm1Armed = true;
-  try {
-    await dev().sendFeatureReport(RPT_BULK, data);
-    await sleep(XM1_SETTLE_MS);
-    try { await rawReceive(RPT_CMD); } catch (e) { /* 官方的 64B 确认读，失败不致命 */ }
-    await dev().sendFeatureReport(RPT_CMD, buildXm1ByteReport(ref[0]));   // ③ 写单字节 = blob[0]
-    await sleep(XM1_SETTLE_MS);
-  } finally {
-    S.xm1Armed = false;                                     // 无论成败，立刻解除武装
-  }
+  const run = async () => {
+    await xm1QueryByte();                                 // ① 握手（空载荷）
+    S.xm1Armed = true;
+    try {
+      await dev().sendFeatureReport(RPT_BULK, data);      // ② 写 blob
+      await sleep(XM1_SETTLE_MS);
+      try { await rawReceive(RPT_CMD); } catch (e) { /* 官方的 64B 确认读，失败不致命 */ }
+      await dev().sendFeatureReport(RPT_CMD, byteReport); // ③ 写单字节 = blob[0]
+      await sleep(XM1_SETTLE_MS);
+    } finally {
+      S.xm1Armed = false;                                 // 无论成败，立刻解除武装
+    }
+  };
+  // 与 transport.ts:118-119 同构：.then(run, run) 让前一个事务失败也不卡死队列。
+  const p: Promise<void> = S.queue.then(run, run);
+  S.queue = p.then(() => {}, () => {});
+  return p;
 }
 
 export function xm1Snapshot(label: string) {
@@ -194,49 +204,57 @@ export function xm1FieldName(off: number): string {
 }
 
 export async function xm1Apply() {
-  if (!S.xm1LastRead || !S.xm1Edit) return banner("err", t("bRead"));
-  // 提取局部别名：入口已判空，但判空结果不会传进下面的 map 闭包——
-  // 闭包里再写 S.xm1LastRead 会报 TS18047（收敛 S 时暴露）。
-  const ref = S.xm1LastRead;
-  const next = xm1PatchEdit(ref, S.xm1Edit);
-  const diffs: number[] = [];
-  for (let i = 0; i < 1024; i++) if (next[i] !== ref[i]) diffs.push(i);
-  if (!diffs.length) return banner("warn", t("xm1NoChange"));
-
-  const lines = diffs.map(o => "  0x" + o.toString(16).padStart(3, "0") + "  " +
-    xm1FieldName(o) + "   " + ref[o].toString(16).padStart(2, "0") + " → " +
-    next[o].toString(16).padStart(2, "0")).join("\n");
-  if (!window.confirm(t("xm1ApplyConfirm").replace("{0}", String(diffs.length)) + "\n\n" + lines)) return;
-
-  xm1Snapshot(t("xm1SnapBeforeWrite"));
-  banner("warn", t("xm1Applying"));
+  /* 写入互斥：与 applySensor / applyPerf / restore8k 共用 S.writing。
+     整个函数（含确认框与提前返回）都在 try/finally 内，任何分支都会释放锁。 */
+  if (S.writing) return banner("warn", t("bBusy"));
+  S.writing = true;
   try {
-    await writeBlobXm1(next);
-    /* 直接调 readBlobXm1（不是按族分发的 readBlob）：对 XM1 而言两者等价，
-       但这样本模块就不需要反向依赖 device-4k，避免模块间成环。 */
-    await readBlobXm1();
-    // 回读校验：把读回的数据按编辑状态再解一次，逐项比对
-    const p = xm1Parse(blob());
-    const want = S.xm1Edit;
-    const bad: string[] = [];
-    if (p.active !== (want.active | 0)) bad.push(t("xm1FActive"));
-    for (let i = 0; i < 4; i++) {
-      const st = want.stages[i], clamp = cpiClamp;
-      const v = clamp(st.x);                      // 写入时 Y 同步为 X
-      if (p.stages[i].on !== !!st.on) bad.push("CPI " + (i + 1) + " " + t("on"));
-      if (p.stages[i].x !== v) bad.push("CPI " + (i + 1) + " X");
-      /* Y 不作为失败条件：XM1 固件根本不使用 Y，其读回值由设备自行处理。
-         这里仅记录，便于日后判断固件是把 Y 同步成 X 还是原样保留。 */
-      if (p.stages[i].y !== v) log("⋯ CPI " + (i + 1) + " 读回 Y=" + p.stages[i].y + "（XM1 固件不使用 Y，仅记录）");
+    if (!S.xm1LastRead || !S.xm1Edit) return banner("err", t("bRead"));
+    // 提取局部别名：入口已判空，但判空结果不会传进下面的 map 闭包——
+    // 闭包里再写 S.xm1LastRead 会报 TS18047（收敛 S 时暴露）。
+    const ref = S.xm1LastRead;
+    const next = xm1PatchEdit(ref, S.xm1Edit);
+    const diffs: number[] = [];
+    for (let i = 0; i < 1024; i++) if (next[i] !== ref[i]) diffs.push(i);
+    if (!diffs.length) return banner("warn", t("xm1NoChange"));
+
+    const lines = diffs.map(o => "  0x" + o.toString(16).padStart(3, "0") + "  " +
+      xm1FieldName(o) + "   " + ref[o].toString(16).padStart(2, "0") + " → " +
+      next[o].toString(16).padStart(2, "0")).join("\n");
+    if (!window.confirm(t("xm1ApplyConfirm").replace("{0}", String(diffs.length)) + "\n\n" + lines)) return;
+
+    xm1Snapshot(t("xm1SnapBeforeWrite"));
+    banner("warn", t("xm1Applying"));
+    try {
+      await writeBlobXm1(next);
+      /* 直接调 readBlobXm1（不是按族分发的 readBlob）：对 XM1 而言两者等价，
+         但这样本模块就不需要反向依赖 device-4k，避免模块间成环。 */
+      await readBlobXm1();
+      // 回读校验：把读回的数据按编辑状态再解一次，逐项比对
+      const p = xm1Parse(blob());
+      const want = S.xm1Edit;
+      const bad: string[] = [];
+      if (p.active !== (want.active | 0)) bad.push(t("xm1FActive"));
+      for (let i = 0; i < 4; i++) {
+        const st = want.stages[i], clamp = cpiClamp;
+        const v = clamp(st.x);                      // 写入时 Y 同步为 X
+        if (p.stages[i].on !== !!st.on) bad.push("CPI " + (i + 1) + " " + t("on"));
+        if (p.stages[i].x !== v) bad.push("CPI " + (i + 1) + " X");
+        /* Y 不作为失败条件：XM1 固件根本不使用 Y，其读回值由设备自行处理。
+           这里仅记录，便于日后判断固件是把 Y 同步成 X 还是原样保留。 */
+        if (p.stages[i].y !== v) log("⋯ CPI " + (i + 1) + " 读回 Y=" + p.stages[i].y + "（XM1 固件不使用 Y，仅记录）");
+      }
+      if (Math.abs(xm1LodToMm(p.lodRaw) - want.lodMM) > 0.05) bad.push(t("xm1FLod"));
+      if (!!p.ripple !== !!want.ripple) bad.push(t("xm1FRipple"));
+      xm1Snapshot(t("xm1SnapAfterWrite"));
+      if (bad.length) { banner("warn", t("xm1VerifyFail") + bad.join("、")); log("⋯ 回读不一致：" + bad.join("、")); }
+      else { banner("ok", t("xm1Applied")); log("✓ XM1 写入成功并已回读校验（" + diffs.length + " 个字节）"); }
+    } catch (e) {
+      banner("err", t("xm1WriteFail") + errMsg(e));
+      log("✗ XM1 写入失败：" + errMsg(e));
     }
-    if (Math.abs(xm1LodToMm(p.lodRaw) - want.lodMM) > 0.05) bad.push(t("xm1FLod"));
-    if (!!p.ripple !== !!want.ripple) bad.push(t("xm1FRipple"));
-    xm1Snapshot(t("xm1SnapAfterWrite"));
-    if (bad.length) { banner("warn", t("xm1VerifyFail") + bad.join("、")); log("⋯ 回读不一致：" + bad.join("、")); }
-    else { banner("ok", t("xm1Applied")); log("✓ XM1 写入成功并已回读校验（" + diffs.length + " 个字节）"); }
-  } catch (e) {
-    banner("err", t("xm1WriteFail") + errMsg(e));
-    log("✗ XM1 写入失败：" + errMsg(e));
+  } finally {
+    S.writing = false;
   }
 }
 
