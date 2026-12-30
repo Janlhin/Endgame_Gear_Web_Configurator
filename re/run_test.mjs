@@ -18,6 +18,7 @@ const ENTRIES = [
   ["re/tests/test_we_diagnostics.ts", "re/tests/.test_we_diagnostics.mjs"],
   ["re/tests/test_we_frame.ts", "re/tests/.test_we_frame.mjs"],
   ["re/tests/test_cmd_frame.ts", "re/tests/.test_cmd_frame.mjs"],
+  ["re/tests/test_bool_switches.ts", "re/tests/.test_bool_switches.mjs"],
   ["re/tests/test_presence.ts", "re/tests/.test_presence.mjs"],
 ];
 

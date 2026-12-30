@@ -98,9 +98,15 @@ export async function openXm2we(d: any) {
   await closeXm2we();
   dev = d;
   /* 有线判定必须覆盖两个鼠标 PID：0x1960 = XM2we、0x1962 = OP1we
-     （2026-10-20 审计：原实现只认 0x1960，OP1we 有线会被标成 2.4G）。 */
+     （2026-10-20 审计：原实现只认 0x1960，OP1we 有线会被标成 2.4G）。
+     型号名也要按 PID 区分，否则 OP1we 有线会被误标成 XM2we，
+     连带 EEPROM dump 标题与诊断包归属一起出错；0x1961 接收器为两者共用，
+     用中性文案避免误认。 */
   wired = d.productId === WE_MOUSE_PID || d.productId === WE_MOUSE_PID2;
-  model = wired ? "XM2we (wired)" : "XM2we (2.4G dongle)";
+  const name = d.productId === WE_MOUSE_PID2 ? "OP1we"
+             : d.productId === WE_MOUSE_PID ? "XM2we"
+             : "XM2we / OP1we";
+  model = `${name} (${wired ? "wired" : "2.4G dongle"})`;
   if (!(await openGuarded(d))) { dev = null; return; }
   sess = new Xm2weSession(d);
   /* 无线与否决定读块间隔（见 Xm2weSession.readConfig 的 35 ms）。 */
@@ -114,7 +120,7 @@ export async function openXm2we(d: any) {
 
   applyLayout("we");
   setConn(true, wired ? t("connectedWired") : t("connectedWireless"));
-  log(`✓ opened ${d.productName} VID=0x${d.vendorId.toString(16)} PID=0x${d.productId.toString(16)} [XM2we]`);
+  log(`✓ opened ${d.productName} VID=0x${d.vendorId.toString(16)} PID=0x${d.productId.toString(16)} [${model}]`);
   log(`  usage pages: ` + (d.collections || []).map((c: any) => `pg0x${c.usagePage.toString(16)}/u0x${c.usage.toString(16)}`).join(","));
   if (bat) log(`⚡ battery ${bat.pct}%${bat.charging ? " (charging)" : ""}`);
   renderInfo();
@@ -185,7 +191,7 @@ function renderCpi() {
       `<td><input type="number" id="weCx${r.slot}" min="50" max="19000" step="50" value="${r.x}" style="width:84px"></td>` +
       `<td><input type="number" id="weCy${r.slot}" min="50" max="19000" step="50" value="${r.y}" style="width:84px"></td>` +
       `<td>${swatch}</td>` +
-      `<td class="muted">${r.ok ? "✓" : `<span style="color:var(--err)">${t("weBadRecord")}</span>`}</td>`;
+      `<td class="muted">${r.ok ? "✓" : `<span style="color:var(--c-sem-err-fg)">${t("weBadRecord")}</span>`}</td>`;
     tb.appendChild(tr);
   }
 
@@ -240,7 +246,7 @@ function renderKeys() {
       `<td>${t("weSlot")} ${r.slot}</td>` +
       `<td>${r.label}</td>` +
       `<td class="muted">0x${typ.toString(16).padStart(2, "0")} / 0x${code.toString(16).padStart(2, "0")} / 0x${param.toString(16).padStart(2, "0")}</td>` +
-      `<td class="muted">${r.ok ? "✓" : `<span style="color:var(--err)">${t("weBadRecord")}</span>`}</td>`;
+      `<td class="muted">${r.ok ? "✓" : `<span style="color:var(--c-sem-err-fg)">${t("weBadRecord")}</span>`}</td>`;
     tb.appendChild(tr);
   }
 }

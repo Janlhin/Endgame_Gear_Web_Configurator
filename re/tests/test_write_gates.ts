@@ -9,7 +9,7 @@
 // 设计口径（本文件钉死的就是它）：
 //   **默认只读**；点写入按钮会弹确认框，确认后**仅本次连接**放行，并强制先导出备份。
 //   所以这里断言的是"没有确认 ⇒ 一定写不出去"，以及"许可不跨连接"。
-import "../_domstub.js";
+import { el } from "../_domstub.js";
 import { Xm2weSession, WE_WRITES_ENABLED, setWeWrites } from "../../src/xm2we.js";
 import { guard4k } from "../../src/connect.js";
 import { xm1GuardQuery, xm1GuardWrite, xm1GuardEchoByte } from "../../src/protocol.js";
@@ -17,6 +17,8 @@ import { xm1WriteDisabled } from "../../src/transport.js";
 import { MOUSE_PIDS } from "../../src/protocol.js";
 import { resetToInitial } from "../../src/presence.js";
 import { S } from "../../src/state.js";
+import { t } from "../../src/i18n.js";
+import { xm1Apply, writeBlobXm1 } from "../../src/device-xm1.js";
 
 let pass = 0, fail = 0;
 const ok = (cond: boolean, name: string, extra = "") => {
@@ -185,6 +187,68 @@ console.log("\n[5] XM1 发送闸门：非常规报文必须**真的不发送**�
   blocked = await fire(send, 0xA0, okEdit);
   ok(blocked === "", "改已核实字段放行（可编辑集合内的受限编辑）", blocked);
   ok(wireSends === 1, "★ 受限编辑确实上 wire", `wireSends=${wireSends}`);
+}
+
+console.log("\n[6] XM1 写路径：S.writing 互斥 + S.queue 串行化（Issue #27 回归）");
+{
+  /* 用假 HIDDevice 观测「线上顺序」，完全不触发真实设备 I/O。
+     两份基准 blob 的首字节不同（0xAB / 0xCD），于是每次 0x08/0x04 写报文的
+     data[4] 就能唯一标记它属于哪个事务。若两个事务交错，wire 顺序必然不同。 */
+  const refA = new Uint8Array(1024); refA[0] = 0xAB;
+  const refB = new Uint8Array(1024); refB[0] = 0xCD;
+  S.xm1 = true; S.eightK = false; S.family4 = false;
+  S.unverified = false; S.unknownModel = false; S.betaArmed = false;
+  S.lastFail = false; S.xm1Armed = false; S.writing = false;
+  S.queue = Promise.resolve(); S.xm1Snaps = []; S.xm1Edit = null;
+
+  // 6a) 第二个入口在 S.writing=true 时必须被拒：不弹确认框、不碰设备、不抢锁
+  let confirmCalls = 0;
+  (window as any).confirm = () => { confirmCalls++; return true; };
+  S.writing = true;
+  await xm1Apply();
+  ok(confirmCalls === 0, "★ S.writing=true 时 xm1Apply 被拒（未弹确认框）");
+  ok(S.writing === true, "被拒的 xm1Apply 不误清他人持有的 S.writing");
+  ok(el("banner").textContent.includes(t("bBusy")), "被拒时显示 bBusy 提示");
+
+  // 6b) early return 也必须释放锁（无读取数据时）
+  S.writing = false;
+  await xm1Apply();
+  ok(S.writing === false, "xm1Apply 提前返回后释放 S.writing");
+
+  // 6c) writeBlobXm1 整事务挂到 S.queue：两次并发调用严格串行
+  const wire: string[] = [];
+  let armedViolations = 0;
+  const fakeDev: any = {
+    opened: true,
+    addEventListener() {},
+    async sendFeatureReport(_rid: number, data: Uint8Array) {
+      const cmd = data[0];
+      const isWrite = cmd === 0x08 || cmd === 0x04;
+      if (isWrite && !S.xm1Armed) armedViolations++;
+      wire.push((isWrite ? (cmd === 0x08 ? "blob:" : "byte:") : "cmd:") +
+                (isWrite ? data[4].toString(16) : cmd.toString(16)));
+    },
+    async receiveFeatureReport() { return new DataView(new Uint8Array([0x01]).buffer); },
+  };
+  S.dev = fakeDev;
+  S.xm1LastRead = refA;
+  const p1 = writeBlobXm1();
+  S.xm1LastRead = refB;
+  const p2 = writeBlobXm1();
+  await Promise.all([p1, p2]);
+  ok(wire.join(",") === "cmd:3,blob:ab,byte:ab,cmd:3,blob:cd,byte:cd",
+     "★ 两个 XM1 写事务在 S.queue 中串行、报文不交错", wire.join(","));
+  ok(armedViolations === 0, "写报文只在 S.xm1Armed 期间发出（无提前解除）", String(armedViolations));
+  ok(!S.xm1Armed, "事务结束后 S.xm1Armed 已清零");
+
+  // 6d) 前一个队列事务失败不能卡死队列（.then(run, run) 语义）
+  S.queue = Promise.reject(new Error("prev failed"));
+  wire.length = 0;
+  await writeBlobXm1();
+  ok(wire.includes("blob:cd"), "前序事务失败后 XM1 写事务仍能执行", wire.join(","));
+  ok(!S.xm1Armed, "失败事务后 S.xm1Armed 仍清零");
+
+  S.writing = false; S.xm1Armed = false; S.queue = Promise.resolve(); S.dev = null;
 }
 
 console.log("\n结果：%d 通过 / %d 失败", pass, fail);
